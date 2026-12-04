@@ -8,7 +8,7 @@ import io
 
 # --- CONFIGURAÇÃO DA PÁGINA ---
 st.set_page_config(
-    page_title="Spray Drop Analyser", 
+    page_title="GotasLab", 
     page_icon="💧", 
     layout="wide"
 )
