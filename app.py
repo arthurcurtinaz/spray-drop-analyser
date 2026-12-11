@@ -53,6 +53,32 @@ def aplicar_interpolacao_bgr(img_bgr, fator_eixo=4):
     return img_bgr
 
 
+# --- FUNÇÃO AUXILIAR DE ZOOM / RECORTE PARA INSPEÇÃO DE PIXELS ---
+def aplicar_zoom_inspecao(img_rgb, zoom_fator=1.0, centro_x_pct=50, centro_y_pct=50):
+    """Recorta uma região ao redor de (centro_x_pct, centro_y_pct) e amplia com INTER_NEAREST para ver pixels reais."""
+    if zoom_fator <= 1.0:
+        return img_rgb
+
+    h, w, _ = img_rgb.shape
+    crop_w = max(1, int(round(w / zoom_fator)))
+    crop_h = max(1, int(round(h / zoom_fator)))
+
+    cx = int(round((centro_x_pct / 100.0) * w))
+    cy = int(round((centro_y_pct / 100.0) * h))
+
+    x1 = max(0, min(w - crop_w, cx - crop_w // 2))
+    y1 = max(0, min(h - crop_h, cy - crop_h // 2))
+    x2 = min(w, x1 + crop_w)
+    y2 = min(h, y1 + crop_h)
+
+    recorte = img_rgb[y1:y2, x1:x2]
+    if recorte.size == 0:
+        return img_rgb
+
+    # INTER_NEAREST mostra os pixels em bloco sem suavizar, ideal para avaliar tamanho de pixel
+    return cv2.resize(recorte, (w, h), interpolation=cv2.INTER_NEAREST)
+
+
 # --- FUNÇÃO AUXILIAR DE PROCESSAMENTO ---
 def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo, diametro_crivo_min, usar_teto, diametro_teto_max, limite_pequena, limite_grande, desenhar_contornos=False):
     altura_px, largura_px, _ = img_bgr.shape
@@ -229,8 +255,8 @@ if modo_app == "📊 Análise Individual":
     
     if uploaded_file is not None:
         image_pil = Image.open(uploaded_file).convert('RGB')
-        img_original = np.array(image_pil)
-        img_original = cv2.cvtColor(img_original, cv2.COLOR_RGB2BGR)
+        img_original_rgb = np.array(image_pil)
+        img_original = cv2.cvtColor(img_original_rgb, cv2.COLOR_RGB2BGR)
 
         # Aplica interpolação 16x (4x por eixo) antes do Otsu e dos contornos
         img_proc = aplicar_interpolacao_bgr(img_original, fator_eixo=fator_eixo)
@@ -245,15 +271,30 @@ if modo_app == "📊 Análise Individual":
             limite_pequena, limite_grande, desenhar_contornos=True
         )
 
+        # Controles de Zoom para inspecionar tamanho de pixel e contornos
+        with st.expander("🔎 Lupa / Zoom de Inspeção de Pixels", expanded=False):
+            z1, z2, z3 = st.columns([1.2, 1, 1])
+            with z1:
+                zoom_fator = st.slider("Nível de Zoom", min_value=1.0, max_value=8.0, value=1.0, step=0.5)
+            with z2:
+                centro_x_pct = st.slider("Posição Horizontal (%)", min_value=0, max_value=100, value=50, step=1)
+            with z3:
+                centro_y_pct = st.slider("Posição Vertical (%)", min_value=0, max_value=100, value=50, step=1)
+
+        img_contornos_rgb = cv2.cvtColor(res["img_contornos"], cv2.COLOR_BGR2RGB)
+        img_orig_exibir = aplicar_zoom_inspecao(img_original_rgb, zoom_fator, centro_x_pct, centro_y_pct)
+        img_cont_exibir = aplicar_zoom_inspecao(img_contornos_rgb, zoom_fator, centro_x_pct, centro_y_pct)
+
         # Layout de Exibição de Imagens
         col1, col2 = st.columns(2)
         with col1:
-            st.subheader("Imagem Original")
-            st.image(image_pil, use_container_width=True)
+            titulo_esq = f"Imagem Original ({zoom_fator:.1f}x)" if zoom_fator > 1.0 else "Imagem Original"
+            st.subheader(titulo_esq)
+            st.image(img_orig_exibir, use_container_width=True)
         with col2:
-            st.subheader("Gotas Detectadas")
-            img_contornos_rgb = cv2.cvtColor(res["img_contornos"], cv2.COLOR_BGR2RGB)
-            st.image(img_contornos_rgb, use_container_width=True)
+            titulo_dir = f"Gotas Detectadas ({zoom_fator:.1f}x)" if zoom_fator > 1.0 else "Gotas Detectadas"
+            st.subheader(titulo_dir)
+            st.image(img_cont_exibir, use_container_width=True)
 
         st.markdown("---")
         
