@@ -53,30 +53,14 @@ def aplicar_interpolacao_bgr(img_bgr, fator_eixo=4):
     return img_bgr
 
 
-# --- FUNÇÃO AUXILIAR DE ZOOM / RECORTE PARA INSPEÇÃO DE PIXELS ---
-def aplicar_zoom_inspecao(img_rgb, zoom_fator=1.0, centro_x_pct=50, centro_y_pct=50):
-    """Recorta uma região ao redor de (centro_x_pct, centro_y_pct) e amplia com INTER_NEAREST para ver pixels reais."""
-    if zoom_fator <= 1.0:
-        return img_rgb
-
-    h, w, _ = img_rgb.shape
-    crop_w = max(1, int(round(w / zoom_fator)))
-    crop_h = max(1, int(round(h / zoom_fator)))
-
-    cx = int(round((centro_x_pct / 100.0) * w))
-    cy = int(round((centro_y_pct / 100.0) * h))
-
-    x1 = max(0, min(w - crop_w, cx - crop_w // 2))
-    y1 = max(0, min(h - crop_h, cy - crop_h // 2))
-    x2 = min(w, x1 + crop_w)
-    y2 = min(h, y1 + crop_h)
-
-    recorte = img_rgb[y1:y2, x1:x2]
-    if recorte.size == 0:
-        return img_rgb
-
-    # INTER_NEAREST mostra os pixels em bloco sem suavizar, ideal para avaliar tamanho de pixel
-    return cv2.resize(recorte, (w, h), interpolation=cv2.INTER_NEAREST)
+# --- FUNÇÃO AUXILIAR DE LIMITE ÓTICO / PIXEL ---
+def calcular_menor_diametro_pixel_um(area_fisica_cm2, total_pixels_img):
+    """Calcula o diâmetro equivalente (µm) correspondente à área de 1 pixel."""
+    if area_fisica_cm2 <= 0 or total_pixels_img <= 0:
+        return None
+    area_total_um2 = area_fisica_cm2 * 100000000.0
+    area_por_pixel_um2 = area_total_um2 / total_pixels_img
+    return 2.0 * math.sqrt(area_por_pixel_um2 / math.pi)
 
 
 # --- FUNÇÃO AUXILIAR DE PROCESSAMENTO ---
@@ -90,6 +74,7 @@ def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo
 
     area_total_um2 = area_fisica_cm2 * 100000000.0
     area_por_pixel_um2 = area_total_um2 / total_pixels_img if total_pixels_img > 0 else 1.0
+    menor_diametro_1px_um = calcular_menor_diametro_pixel_um(area_fisica_cm2, total_pixels_img)
 
     contornos, _ = cv2.findContours(img_binaria, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
@@ -178,12 +163,17 @@ def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo
         "span": span,
         "pct_vol_deriva": pct_vol_deriva,
         "pct_vol_escorrimento": pct_vol_escorrimento,
-        "img_contornos": img_contornos
+        "img_contornos": img_contornos,
+        "menor_diametro_1px_um": menor_diametro_1px_um,
+        "largura_px": largura_px,
+        "altura_px": altura_px,
+        "total_pixels_img": total_pixels_img
     }
 
 
 # --- TÍTULO E BARRA LATERAL DO APLICATIVO ---
 st.title("💧 Spray Drop Analyser — Análise de Papel Hidrossensível")
+limite_pixel_placeholder = st.empty()
 
 modo_app = st.sidebar.radio("🧭 Modo de Operação", ["📊 Análise Individual", "📂 Análise em Lote (Excel)"])
 
@@ -244,6 +234,11 @@ diametro_teto_max = 800.0
 if usar_teto:
     diametro_teto_max = st.sidebar.number_input("Descartar acima de (µm):", min_value=300.0, max_value=2000.0, value=800.0, step=50.0)
 
+# Exibe o limite discreto logo abaixo do título
+limite_pixel_placeholder.caption(
+    f"📐 Limite teórico por pixel (1 px, área {area_fisica_cm2:g} cm²): envie uma foto para calcular"
+)
+
 
 # ==========================================
 # MODO 1: ANÁLISE INDIVIDUAL
@@ -255,8 +250,8 @@ if modo_app == "📊 Análise Individual":
     
     if uploaded_file is not None:
         image_pil = Image.open(uploaded_file).convert('RGB')
-        img_original_rgb = np.array(image_pil)
-        img_original = cv2.cvtColor(img_original_rgb, cv2.COLOR_RGB2BGR)
+        img_original = np.array(image_pil)
+        img_original = cv2.cvtColor(img_original, cv2.COLOR_RGB2BGR)
 
         # Aplica interpolação 16x (4x por eixo) antes do Otsu e dos contornos
         img_proc = aplicar_interpolacao_bgr(img_original, fator_eixo=fator_eixo)
@@ -271,30 +266,22 @@ if modo_app == "📊 Análise Individual":
             limite_pequena, limite_grande, desenhar_contornos=True
         )
 
-        # Controles de Zoom para inspecionar tamanho de pixel e contornos
-        with st.expander("🔎 Lupa / Zoom de Inspeção de Pixels", expanded=False):
-            z1, z2, z3 = st.columns([1.2, 1, 1])
-            with z1:
-                zoom_fator = st.slider("Nível de Zoom", min_value=1.0, max_value=8.0, value=1.0, step=0.5)
-            with z2:
-                centro_x_pct = st.slider("Posição Horizontal (%)", min_value=0, max_value=100, value=50, step=1)
-            with z3:
-                centro_y_pct = st.slider("Posição Vertical (%)", min_value=0, max_value=100, value=50, step=1)
-
-        img_contornos_rgb = cv2.cvtColor(res["img_contornos"], cv2.COLOR_BGR2RGB)
-        img_orig_exibir = aplicar_zoom_inspecao(img_original_rgb, zoom_fator, centro_x_pct, centro_y_pct)
-        img_cont_exibir = aplicar_zoom_inspecao(img_contornos_rgb, zoom_fator, centro_x_pct, centro_y_pct)
+        menor_d_um = res["menor_diametro_1px_um"]
+        if menor_d_um is not None:
+            modo_px = "16x" if usar_interp_16x else "1x"
+            limite_pixel_placeholder.caption(
+                f"📐 Menor gota teórica detectável (1 px = {area_fisica_cm2 / res['total_pixels_img'] * 1e8:,.0f} µm² em {res['largura_px']}×{res['altura_px']} px, {modo_px}): **~{menor_d_um:.1f} µm** (diâmetro equivalente)"
+            )
 
         # Layout de Exibição de Imagens
         col1, col2 = st.columns(2)
         with col1:
-            titulo_esq = f"Imagem Original ({zoom_fator:.1f}x)" if zoom_fator > 1.0 else "Imagem Original"
-            st.subheader(titulo_esq)
-            st.image(img_orig_exibir, use_container_width=True)
+            st.subheader("Imagem Original")
+            st.image(image_pil, use_container_width=True)
         with col2:
-            titulo_dir = f"Gotas Detectadas ({zoom_fator:.1f}x)" if zoom_fator > 1.0 else "Gotas Detectadas"
-            st.subheader(titulo_dir)
-            st.image(img_cont_exibir, use_container_width=True)
+            st.subheader("Gotas Detectadas")
+            img_contornos_rgb = cv2.cvtColor(res["img_contornos"], cv2.COLOR_BGR2RGB)
+            st.image(img_contornos_rgb, use_container_width=True)
 
         st.markdown("---")
         
@@ -369,6 +356,15 @@ else:
     
     if uploaded_files:
         st.info(f"📁 {len(uploaded_files)} imagem(ns) na fila de processamento.")
+
+        primeira_pil = Image.open(uploaded_files[0]).convert('RGB')
+        p_h, p_w = np.array(primeira_pil).shape[:2]
+        limite_1a_foto = calcular_menor_diametro_pixel_um(area_fisica_cm2, (p_w * fator_eixo) * (p_h * fator_eixo))
+        if limite_1a_foto is not None:
+            modo_px = "16x" if usar_interp_16x else "1x"
+            limite_pixel_placeholder.caption(
+                f"📐 Menor gota teórica (1 px na 1ª foto {p_w * fator_eixo}×{p_h * fator_eixo} px, {modo_px}, {area_fisica_cm2:g} cm²): **~{limite_1a_foto:.1f} µm** (diâmetro equivalente)"
+            )
         
         if st.button("🚀 Processar Lote e Gerar Excel"):
             resultados_lote = []
@@ -416,6 +412,7 @@ else:
                 resultados_lote.append({
                     "Arquivo": nome_arquivo,
                     "Interpolação": "16x" if usar_interp_16x else "1x",
+                    "Menor Gota 1px (µm)": round(res["menor_diametro_1px_um"], 1) if res["menor_diametro_1px_um"] else None,
                     "Modo Limiar": "Global" if usar_global else "Individual",
                     "Limiar Otsu": otsu_base_exibir,
                     "Limiar Usado": limiar_final,
