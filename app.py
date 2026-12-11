@@ -39,18 +39,6 @@ pwa_code = """
 st.markdown(pwa_code, unsafe_allow_html=True)
 
 
-# --- FUNÇÃO AUXILIAR DE INTERPOLAÇÃO ---
-def aplicar_interpolacao_bgr(img_bgr, fator_eixo=4):
-    """Multiplica cada eixo por fator_eixo (fator_eixo=4 => 16x mais pixels no total)."""
-    if fator_eixo > 1:
-        return cv2.resize(
-            img_bgr,
-            (0, 0),
-            fx=fator_eixo,
-            fy=fator_eixo,
-            interpolation=cv2.INTER_CUBIC
-        )
-    return img_bgr
 
 
 # --- FUNÇÃO AUXILIAR DE ZOOM / RECORTE PARA INSPEÇÃO DE PIXELS ---
