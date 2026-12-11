@@ -38,6 +38,21 @@ pwa_code = """
 """
 st.markdown(pwa_code, unsafe_allow_html=True)
 
+
+# --- FUNÇÃO AUXILIAR DE INTERPOLAÇÃO ---
+def aplicar_interpolacao_bgr(img_bgr, fator_eixo=4):
+    """Multiplica cada eixo por fator_eixo (fator_eixo=4 => 16x mais pixels no total)."""
+    if fator_eixo > 1:
+        return cv2.resize(
+            img_bgr,
+            (0, 0),
+            fx=fator_eixo,
+            fy=fator_eixo,
+            interpolation=cv2.INTER_CUBIC
+        )
+    return img_bgr
+
+
 # --- FUNÇÃO AUXILIAR DE PROCESSAMENTO ---
 def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo, diametro_crivo_min, usar_teto, diametro_teto_max, limite_pequena, limite_grande, desenhar_contornos=False):
     altura_px, largura_px, _ = img_bgr.shape
@@ -173,6 +188,13 @@ elif "1.00" in tipo_papel:
 else:
     area_fisica_cm2 = 19.75
 
+usar_interp_16x = st.sidebar.checkbox(
+    "Interpolação Bicúbica 16x (4x por eixo)",
+    value=True,
+    help="Multiplica a grade de pixels por 16 (4x na largura e 4x na altura) via interpolação bicúbica antes do Otsu e dos contornos."
+)
+fator_eixo = 4 if usar_interp_16x else 1
+
 sensibilidade_extra = st.sidebar.slider(
     "Ajuste Fino do Limiar (Offset)", 
     min_value=-50, 
@@ -210,12 +232,15 @@ if modo_app == "📊 Análise Individual":
         img_original = np.array(image_pil)
         img_original = cv2.cvtColor(img_original, cv2.COLOR_RGB2BGR)
 
-        img_canal = img_original[:, :, 1]
+        # Aplica interpolação 16x (4x por eixo) antes do Otsu e dos contornos
+        img_proc = aplicar_interpolacao_bgr(img_original, fator_eixo=fator_eixo)
+
+        img_canal = img_proc[:, :, 1]
         limiar_otsu, _ = cv2.threshold(img_canal, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         limiar_final = int(max(0, min(255, limiar_otsu + sensibilidade_extra)))
 
         res = processar_imagem_unica(
-            img_original, limiar_final, area_fisica_cm2,
+            img_proc, limiar_final, area_fisica_cm2,
             usar_crivo, diametro_crivo_min, usar_teto, diametro_teto_max,
             limite_pequena, limite_grande, desenhar_contornos=True
         )
@@ -232,7 +257,8 @@ if modo_app == "📊 Análise Individual":
 
         st.markdown("---")
         
-        st.info(f"🔍 **Parâmetros de Binarização (Canal Verde):** Limiar base de Otsu = **{int(limiar_otsu)}** | Limiar Aplicado (com Offset) = **{limiar_final}**")
+        interp_info = "Interpolação 16x ativa (4x por eixo)" if usar_interp_16x else "Resolução original (1x)"
+        st.info(f"🔍 **Parâmetros de Binarização (Canal Verde):** Limiar base de Otsu = **{int(limiar_otsu)}** | Limiar Aplicado (com Offset) = **{limiar_final}** | {interp_info}")
 
         st.subheader("📈 Relatório de Resultados")
         
@@ -315,11 +341,14 @@ else:
                 image_pil = Image.open(uploaded_file).convert('RGB')
                 img_original = np.array(image_pil)
                 img_original = cv2.cvtColor(img_original, cv2.COLOR_RGB2BGR)
+
+                # Aplica interpolação 16x (4x por eixo) antes do Otsu
+                img_proc = aplicar_interpolacao_bgr(img_original, fator_eixo=fator_eixo)
                 
-                img_canal = img_original[:, :, 1]
+                img_canal = img_proc[:, :, 1]
                 limiar_otsu, _ = cv2.threshold(img_canal, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
                 
-                imagens_carregadas.append((uploaded_file.name, img_original, limiar_otsu))
+                imagens_carregadas.append((uploaded_file.name, img_proc, limiar_otsu))
                 otsus_individuais.append(limiar_otsu)
             
             usar_global = "Global" in metodo_otsu_lote
@@ -329,7 +358,7 @@ else:
                 limiar_global_final = int(max(0, min(255, otsu_global_calculado + sensibilidade_extra)))
                 st.info(f"🌐 **Limiar Global Unificado Calculado:** Otsu Mediano = **{otsu_global_calculado}** | Aplicado a todas (com Offset) = **{limiar_global_final}**")
 
-            for i, (nome_arquivo, img_original, otsu_ind) in enumerate(imagens_carregadas):
+            for i, (nome_arquivo, img_proc, otsu_ind) in enumerate(imagens_carregadas):
                 if usar_global:
                     otsu_base_exibir = otsu_global_calculado
                     limiar_final = limiar_global_final
@@ -338,13 +367,14 @@ else:
                     limiar_final = int(max(0, min(255, otsu_ind + sensibilidade_extra)))
 
                 res = processar_imagem_unica(
-                    img_original, limiar_final, area_fisica_cm2,
+                    img_proc, limiar_final, area_fisica_cm2,
                     usar_crivo, diametro_crivo_min, usar_teto, diametro_teto_max,
                     limite_pequena, limite_grande, desenhar_contornos=False
                 )
 
                 resultados_lote.append({
                     "Arquivo": nome_arquivo,
+                    "Interpolação": "16x" if usar_interp_16x else "1x",
                     "Modo Limiar": "Global" if usar_global else "Individual",
                     "Limiar Otsu": otsu_base_exibir,
                     "Limiar Usado": limiar_final,
