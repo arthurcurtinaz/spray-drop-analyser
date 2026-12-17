@@ -92,13 +92,13 @@ def detectar_e_retificar(img_bgr, largura_mm=76.0, altura_mm=26.0, margem_mm=0.3
     return ret_img, area_cm2
 
 
-def preparar_imagem(img_bgr, tentar_detectar):
+def preparar_imagem(img_bgr, tentar_detectar, largura_mm=76.0, altura_mm=26.0):
     """Retorna (imagem, status, area_cm2). status: True = cartão detectado e retificado
     (area_cm2 = área efetiva da imagem devolvida), False = detecção tentada e falhou
     (imagem original; area_cm2 = None), None = detecção não solicitada (area_cm2 = None)."""
     if not tentar_detectar:
         return img_bgr, None, None
-    retificada, area_cm2 = detectar_e_retificar(img_bgr, largura_mm=76.0, altura_mm=26.0)
+    retificada, area_cm2 = detectar_e_retificar(img_bgr, largura_mm=max(largura_mm, altura_mm), altura_mm=min(largura_mm, altura_mm))
     if retificada is None:
         return img_bgr, False, None
     return retificada, True, area_cm2
@@ -264,15 +264,20 @@ st.sidebar.header("⚙️ Parâmetros de Calibração")
 
 tipo_papel = st.sidebar.selectbox(
     "Área Física de Referência", 
-    ["Papel Padrão (19.75 cm²)", "Amostra Pequena (1.00 cm²)", "Personalizado (cm²)"]
+    ["Papel Padrão (19.75 cm²)", "Amostra Pequena (1.00 cm²)", "Personalizado (largura × altura)"]
 )
 
+largura_papel_mm, altura_papel_mm = None, None   # dimensões conhecidas => detecção automática possível
 if "Personalizado" in tipo_papel:
-    area_fisica_cm2 = st.sidebar.number_input("Digite a área em cm²", min_value=0.1, max_value=100.0, value=19.75, step=0.25)
+    largura_papel_mm = st.sidebar.number_input("Largura do papel (mm)", min_value=10.0, max_value=300.0, value=76.0, step=1.0)
+    altura_papel_mm = st.sidebar.number_input("Altura do papel (mm)", min_value=10.0, max_value=300.0, value=26.0, step=1.0)
+    area_fisica_cm2 = largura_papel_mm * altura_papel_mm / 100.0
+    st.sidebar.caption(f"Área calculada: {area_fisica_cm2:.2f} cm²")
 elif "1.00" in tipo_papel:
     area_fisica_cm2 = 1.00
 else:
     area_fisica_cm2 = 19.75
+    largura_papel_mm, altura_papel_mm = 76.0, 26.0
 
 usar_interp_16x = st.sidebar.checkbox(
     "Interpolação Bicúbica 16x (4x por eixo)",
@@ -292,11 +297,11 @@ sensibilidade_extra = st.sidebar.slider(
 usar_deteccao = st.sidebar.checkbox(
     "Detectar cartão automaticamente",
     value=True,
-    help="Localiza o cartão amarelo (76 × 26 mm) na foto, corrige inclinação/perspectiva e recorta. Só vale para o 'Papel Padrão'. Se falhar, a foto é usada como enviada (recorte-a manualmente)."
+    help="Localiza o cartão amarelo na foto, corrige inclinação/perspectiva e recorta, usando a largura e altura do papel escolhido (Papel Padrão 76 × 26 mm, ou Personalizado). Se falhar, a foto é usada como enviada (recorte-a manualmente)."
 )
-deteccao_ativa = usar_deteccao and ("Padrão" in tipo_papel)
+deteccao_ativa = usar_deteccao and (largura_papel_mm is not None)
 if usar_deteccao and not deteccao_ativa:
-    st.sidebar.caption("A detecção automática só funciona com o Papel Padrão (76 × 26 mm).")
+    st.sidebar.caption("A detecção automática precisa das dimensões do papel: use o Papel Padrão ou o Personalizado (largura × altura).")
 
 fator_espalhamento = st.sidebar.number_input(
     "Fator de espalhamento (FE)",
@@ -342,7 +347,7 @@ if modo_app == "📊 Análise Individual":
         img_original = np.array(image_pil)
         img_original = cv2.cvtColor(img_original, cv2.COLOR_RGB2BGR)
 
-        img_original, cartao_ok, area_det = preparar_imagem(img_original, deteccao_ativa)
+        img_original, cartao_ok, area_det = preparar_imagem(img_original, deteccao_ativa, largura_papel_mm, altura_papel_mm)
         area_calc = area_det if cartao_ok else area_fisica_cm2
         if cartao_ok is True:
             st.success(f"✅ Cartão detectado e corrigido automaticamente (área analisada: {area_calc:.2f} cm², com margem de 0,3 mm descartada nas bordas).")
@@ -458,7 +463,7 @@ else:
 
         primeira_pil = Image.open(uploaded_files[0]).convert('RGB')
         primeira_bgr = cv2.cvtColor(np.array(primeira_pil), cv2.COLOR_RGB2BGR)
-        primeira_bgr, ok_1a, area_1a = preparar_imagem(primeira_bgr, deteccao_ativa)
+        primeira_bgr, ok_1a, area_1a = preparar_imagem(primeira_bgr, deteccao_ativa, largura_papel_mm, altura_papel_mm)
         p_h, p_w = primeira_bgr.shape[:2]
         area_ref_1a = area_1a if ok_1a else area_fisica_cm2
         limite_1a_foto = calcular_menor_diametro_pixel_um(area_ref_1a, (p_w * fator_eixo) * (p_h * fator_eixo))
@@ -480,7 +485,7 @@ else:
                 image_pil = Image.open(uploaded_file).convert('RGB')
                 img_original = np.array(image_pil)
                 img_original = cv2.cvtColor(img_original, cv2.COLOR_RGB2BGR)
-                img_original, cartao_ok, area_det = preparar_imagem(img_original, deteccao_ativa)
+                img_original, cartao_ok, area_det = preparar_imagem(img_original, deteccao_ativa, largura_papel_mm, altura_papel_mm)
                 area_calc = area_det if cartao_ok else area_fisica_cm2
 
                 # Aplica interpolação 16x (4x por eixo) antes do Otsu
