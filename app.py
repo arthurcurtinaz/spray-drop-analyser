@@ -39,6 +39,71 @@ pwa_code = """
 st.markdown(pwa_code, unsafe_allow_html=True)
 
 
+# --- DETECÇÃO AUTOMÁTICA DO CARTÃO (cor amarela + correção de perspectiva) ---
+
+def _ordenar_cantos(pts):
+    pts = pts.reshape(4, 2).astype("float32")
+    s = pts.sum(axis=1); d = np.diff(pts, axis=1).ravel()
+    return np.array([pts[np.argmin(s)], pts[np.argmin(d)],
+                     pts[np.argmax(s)], pts[np.argmax(d)]], dtype="float32")  # TL, TR, BR, BL
+
+def detectar_e_retificar(img_bgr, largura_mm=76.0, altura_mm=26.0, margem_mm=0.3):
+    """Retorna (imagem_retificada, area_cm2_efetiva) ou (None, None) se não achar o cartão.
+    Descarta `margem_mm` em cada borda (evita pixels do fundo); a área efetiva já desconta isso."""
+    h, w = img_bgr.shape[:2]
+    escala = 1000 / max(h, w)
+    peq = cv2.resize(img_bgr, None, fx=escala, fy=escala, interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(cv2.GaussianBlur(peq, (7, 7), 0), cv2.COLOR_BGR2HSV)
+    # amarelo (OpenCV: H 0-179). Ajuste se o seu fundo for diferente.
+    mask = cv2.inRange(hsv, (18, 110, 110), (40, 255, 255))   # amarelo saturado (fundos marrons/solo ficam de fora)
+    # as gotas azuis abrem "buracos" no amarelo: fechar para o cartão virar um bloco único
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return None, None
+    c = max(cnts, key=cv2.contourArea)
+    if cv2.contourArea(c) < 0.05 * peq.shape[0] * peq.shape[1]:
+        return None, None
+    hull = cv2.convexHull(c)
+    ret = cv2.minAreaRect(hull)
+    if cv2.contourArea(hull) < 0.85 * ret[1][0] * ret[1][1]:      # não é um retângulo
+        return None, None
+    quad = cv2.approxPolyDP(hull, 0.02 * cv2.arcLength(hull, True), True)
+    if len(quad) != 4:
+        quad = cv2.boxPoints(cv2.minAreaRect(hull))
+    cantos = _ordenar_cantos(np.asarray(quad)) / escala   # volta à resolução original
+
+    # lado maior/menor do cartão medidos na foto -> define a resolução de saída
+    lado_a = np.linalg.norm(cantos[1] - cantos[0]); lado_b = np.linalg.norm(cantos[3] - cantos[0])
+    if lado_a < lado_b:                       # cartão fotografado na vertical: reordena
+        cantos = np.roll(cantos, -1, axis=0)
+        lado_a, lado_b = lado_b, lado_a
+    px_por_mm = lado_a / largura_mm
+    W, H = int(round(largura_mm * px_por_mm)), int(round(altura_mm * px_por_mm))
+    dst = np.array([[0, 0], [W - 1, 0], [W - 1, H - 1], [0, H - 1]], dtype="float32")
+    M = cv2.getPerspectiveTransform(cantos, dst)
+    ret_img = cv2.warpPerspective(img_bgr, M, (W, H), flags=cv2.INTER_CUBIC)
+    m = int(round(margem_mm * px_por_mm))
+    if m > 0:
+        ret_img = ret_img[m:H - m, m:W - m]
+    area_cm2 = (largura_mm - 2 * margem_mm) * (altura_mm - 2 * margem_mm) / 100.0
+    return ret_img, area_cm2
+
+
+def preparar_imagem(img_bgr, tentar_detectar):
+    """Retorna (imagem, status, area_cm2). status: True = cartão detectado e retificado
+    (area_cm2 = área efetiva da imagem devolvida), False = detecção tentada e falhou
+    (imagem original; area_cm2 = None), None = detecção não solicitada (area_cm2 = None)."""
+    if not tentar_detectar:
+        return img_bgr, None, None
+    retificada, area_cm2 = detectar_e_retificar(img_bgr, largura_mm=76.0, altura_mm=26.0)
+    if retificada is None:
+        return img_bgr, False, None
+    return retificada, True, area_cm2
+
+
 # --- FUNÇÃO AUXILIAR DE INTERPOLAÇÃO ---
 def aplicar_interpolacao_bgr(img_bgr, fator_eixo=4):
     """Multiplica cada eixo por fator_eixo (fator_eixo=4 => 16x mais pixels no total)."""
@@ -64,7 +129,7 @@ def calcular_menor_diametro_pixel_um(area_fisica_cm2, total_pixels_img):
 
 
 # --- FUNÇÃO AUXILIAR DE PROCESSAMENTO ---
-def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo, diametro_crivo_min, usar_teto, diametro_teto_max, limite_pequena, limite_grande, desenhar_contornos=False):
+def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo, diametro_crivo_min, usar_teto, diametro_teto_max, limite_pequena, limite_grande, desenhar_contornos=False, fator_espalhamento=1.0):
     altura_px, largura_px, _ = img_bgr.shape
     total_pixels_img = largura_px * altura_px
 
@@ -92,12 +157,16 @@ def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo
         area_px = cv2.contourArea(c)
         if area_px > 0:
             area_um2 = area_px * area_por_pixel_um2
-            diametro_um = 2 * math.sqrt(area_um2 / math.pi)
+            # Diâmetro equivalente da MANCHA no papel (base dos filtros de ruído)
+            diametro_mancha_um = 2 * math.sqrt(area_um2 / math.pi)
 
-            if usar_crivo and diametro_um < diametro_crivo_min:
+            if usar_crivo and diametro_mancha_um < diametro_crivo_min:
                 continue
-            if usar_teto and diametro_um > diametro_teto_max:
+            if usar_teto and diametro_mancha_um > diametro_teto_max:
                 continue
+
+            # Diâmetro estimado da GOTA = mancha / fator de espalhamento (FE=1: sem correção)
+            diametro_um = diametro_mancha_um / fator_espalhamento
 
             soma_area_gotas_px += area_px
             total_gotas += 1
@@ -165,6 +234,7 @@ def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo
         "pct_vol_escorrimento": pct_vol_escorrimento,
         "img_contornos": img_contornos,
         "menor_diametro_1px_um": menor_diametro_1px_um,
+        "fator_espalhamento": fator_espalhamento,
         "largura_px": largura_px,
         "altura_px": altura_px,
         "total_pixels_img": total_pixels_img
@@ -219,6 +289,25 @@ sensibilidade_extra = st.sidebar.slider(
     step=1
 )
 
+usar_deteccao = st.sidebar.checkbox(
+    "Detectar cartão automaticamente",
+    value=True,
+    help="Localiza o cartão amarelo (76 × 26 mm) na foto, corrige inclinação/perspectiva e recorta. Só vale para o 'Papel Padrão'. Se falhar, a foto é usada como enviada (recorte-a manualmente)."
+)
+deteccao_ativa = usar_deteccao and ("Padrão" in tipo_papel)
+if usar_deteccao and not deteccao_ativa:
+    st.sidebar.caption("A detecção automática só funciona com o Papel Padrão (76 × 26 mm).")
+
+fator_espalhamento = st.sidebar.number_input(
+    "Fator de espalhamento (FE)",
+    min_value=1.0, max_value=5.0, value=1.0, step=0.05,
+    help="Diâmetro da gota = diâmetro da mancha ÷ FE. Com FE = 1,0 não há correção e os diâmetros (D0.1, DMV, D0.9) correspondem à mancha no papel. O FE depende do papel, da calda e do tamanho da gota."
+)
+if fator_espalhamento == 1.0:
+    st.sidebar.caption("FE = 1,0: diâmetros referem-se à **mancha** no papel.")
+else:
+    st.sidebar.caption(f"FE = {fator_espalhamento:g}: diâmetros estimados da **gota** (mancha ÷ FE).")
+
 st.sidebar.subheader("📏 Limites de Classificação (µm)")
 limite_pequena = st.sidebar.number_input("Limite Máx. p/ Gotas Finas", min_value=50, max_value=300, value=150, step=10)
 limite_grande = st.sidebar.number_input("Limite Mín. p/ Gotas Médias/Grossas", min_value=200, max_value=600, value=300, step=10)
@@ -253,6 +342,14 @@ if modo_app == "📊 Análise Individual":
         img_original = np.array(image_pil)
         img_original = cv2.cvtColor(img_original, cv2.COLOR_RGB2BGR)
 
+        img_original, cartao_ok, area_det = preparar_imagem(img_original, deteccao_ativa)
+        area_calc = area_det if cartao_ok else area_fisica_cm2
+        if cartao_ok is True:
+            st.success(f"✅ Cartão detectado e corrigido automaticamente (área analisada: {area_calc:.2f} cm², com margem de 0,3 mm descartada nas bordas).")
+            image_pil = Image.fromarray(cv2.cvtColor(img_original, cv2.COLOR_BGR2RGB))
+        elif cartao_ok is False:
+            st.warning("⚠️ Cartão não detectado automaticamente. A foto foi usada como enviada: recorte-a deixando só o cartão, senão a calibração fica incorreta.")
+
         # Aplica interpolação 16x (4x por eixo) antes do Otsu e dos contornos
         img_proc = aplicar_interpolacao_bgr(img_original, fator_eixo=fator_eixo)
 
@@ -261,16 +358,17 @@ if modo_app == "📊 Análise Individual":
         limiar_final = int(max(0, min(255, limiar_otsu + sensibilidade_extra)))
 
         res = processar_imagem_unica(
-            img_proc, limiar_final, area_fisica_cm2,
+            img_proc, limiar_final, area_calc,
             usar_crivo, diametro_crivo_min, usar_teto, diametro_teto_max,
-            limite_pequena, limite_grande, desenhar_contornos=True
+            limite_pequena, limite_grande, desenhar_contornos=True,
+            fator_espalhamento=fator_espalhamento
         )
 
         menor_d_um = res["menor_diametro_1px_um"]
         if menor_d_um is not None:
             modo_px = "16x" if usar_interp_16x else "1x"
             limite_pixel_placeholder.caption(
-                f"📐 Menor gota teórica detectável (1 px = {area_fisica_cm2 / res['total_pixels_img'] * 1e8:,.0f} µm² em {res['largura_px']}×{res['altura_px']} px, {modo_px}): **~{menor_d_um:.1f} µm** (diâmetro equivalente)"
+                f"📐 Menor gota teórica detectável (1 px = {area_calc / res['total_pixels_img'] * 1e8:,.0f} µm² em {res['largura_px']}×{res['altura_px']} px, {modo_px}): **~{menor_d_um:.1f} µm** (diâmetro equivalente)"
             )
 
         # Layout de Exibição de Imagens
@@ -289,6 +387,7 @@ if modo_app == "📊 Análise Individual":
         st.info(f"🔍 **Parâmetros de Binarização (Canal Verde):** Limiar base de Otsu = **{int(limiar_otsu)}** | Limiar Aplicado (com Offset) = **{limiar_final}** | {interp_info}")
 
         st.subheader("📈 Relatório de Resultados")
+        st.caption("Diâmetros: " + ("equivalentes da **mancha** no papel (FE = 1,0)." if fator_espalhamento == 1.0 else f"estimados da **gota** (mancha ÷ FE, FE = {fator_espalhamento:g})."))
         
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Total de Gotas", res["total_gotas"])
@@ -358,12 +457,15 @@ else:
         st.info(f"📁 {len(uploaded_files)} imagem(ns) na fila de processamento.")
 
         primeira_pil = Image.open(uploaded_files[0]).convert('RGB')
-        p_h, p_w = np.array(primeira_pil).shape[:2]
-        limite_1a_foto = calcular_menor_diametro_pixel_um(area_fisica_cm2, (p_w * fator_eixo) * (p_h * fator_eixo))
+        primeira_bgr = cv2.cvtColor(np.array(primeira_pil), cv2.COLOR_RGB2BGR)
+        primeira_bgr, ok_1a, area_1a = preparar_imagem(primeira_bgr, deteccao_ativa)
+        p_h, p_w = primeira_bgr.shape[:2]
+        area_ref_1a = area_1a if ok_1a else area_fisica_cm2
+        limite_1a_foto = calcular_menor_diametro_pixel_um(area_ref_1a, (p_w * fator_eixo) * (p_h * fator_eixo))
         if limite_1a_foto is not None:
             modo_px = "16x" if usar_interp_16x else "1x"
             limite_pixel_placeholder.caption(
-                f"📐 Menor gota teórica (1 px na 1ª foto {p_w * fator_eixo}×{p_h * fator_eixo} px, {modo_px}, {area_fisica_cm2:g} cm²): **~{limite_1a_foto:.1f} µm** (diâmetro equivalente)"
+                f"📐 Menor gota teórica (1 px na 1ª foto {p_w * fator_eixo}×{p_h * fator_eixo} px, {modo_px}, {area_ref_1a:g} cm²): **~{limite_1a_foto:.1f} µm** (diâmetro equivalente)"
             )
         
         if st.button("🚀 Processar Lote e Gerar Excel"):
@@ -378,6 +480,8 @@ else:
                 image_pil = Image.open(uploaded_file).convert('RGB')
                 img_original = np.array(image_pil)
                 img_original = cv2.cvtColor(img_original, cv2.COLOR_RGB2BGR)
+                img_original, cartao_ok, area_det = preparar_imagem(img_original, deteccao_ativa)
+                area_calc = area_det if cartao_ok else area_fisica_cm2
 
                 # Aplica interpolação 16x (4x por eixo) antes do Otsu
                 img_proc = aplicar_interpolacao_bgr(img_original, fator_eixo=fator_eixo)
@@ -385,7 +489,7 @@ else:
                 img_canal = img_proc[:, :, 1]
                 limiar_otsu, _ = cv2.threshold(img_canal, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
                 
-                imagens_carregadas.append((uploaded_file.name, img_proc, limiar_otsu))
+                imagens_carregadas.append((uploaded_file.name, img_proc, limiar_otsu, cartao_ok, area_calc))
                 otsus_individuais.append(limiar_otsu)
             
             usar_global = "Global" in metodo_otsu_lote
@@ -395,7 +499,7 @@ else:
                 limiar_global_final = int(max(0, min(255, otsu_global_calculado + sensibilidade_extra)))
                 st.info(f"🌐 **Limiar Global Unificado Calculado:** Otsu Mediano = **{otsu_global_calculado}** | Aplicado a todas (com Offset) = **{limiar_global_final}**")
 
-            for i, (nome_arquivo, img_proc, otsu_ind) in enumerate(imagens_carregadas):
+            for i, (nome_arquivo, img_proc, otsu_ind, cartao_ok, area_calc) in enumerate(imagens_carregadas):
                 if usar_global:
                     otsu_base_exibir = otsu_global_calculado
                     limiar_final = limiar_global_final
@@ -404,13 +508,17 @@ else:
                     limiar_final = int(max(0, min(255, otsu_ind + sensibilidade_extra)))
 
                 res = processar_imagem_unica(
-                    img_proc, limiar_final, area_fisica_cm2,
+                    img_proc, limiar_final, area_calc,
                     usar_crivo, diametro_crivo_min, usar_teto, diametro_teto_max,
-                    limite_pequena, limite_grande, desenhar_contornos=False
+                    limite_pequena, limite_grande, desenhar_contornos=False,
+                    fator_espalhamento=fator_espalhamento
                 )
 
                 resultados_lote.append({
                     "Arquivo": nome_arquivo,
+                    "Cartão detectado": {True: "Sim", False: "Não", None: "—"}[cartao_ok],
+                    "Fator de Espalhamento": fator_espalhamento,
+                    "Área analisada (cm²)": round(area_calc, 2),
                     "Interpolação": "16x" if usar_interp_16x else "1x",
                     "Menor Gota 1px (µm)": round(res["menor_diametro_1px_um"], 1) if res["menor_diametro_1px_um"] else None,
                     "Modo Limiar": "Global" if usar_global else "Individual",
@@ -433,6 +541,9 @@ else:
 
             df_resultado = pd.DataFrame(resultados_lote)
             st.success("✅ Lote processado com sucesso!")
+            n_falhas = sum(1 for r in resultados_lote if r["Cartão detectado"] == "Não")
+            if n_falhas:
+                st.warning(f"⚠️ Cartão não detectado em {n_falhas} foto(s) (coluna 'Cartão detectado'). Nelas a calibração presume que a foto já está recortada.")
             st.dataframe(df_resultado, use_container_width=True)
 
             output = io.BytesIO()
