@@ -104,6 +104,49 @@ def preparar_imagem(img_bgr, tentar_detectar, largura_mm=76.0, altura_mm=26.0):
     return retificada, True, area_cm2
 
 
+# --- DETALHE POR GOTA E ZOOM EM PIXELS ---
+def contar_pixels_contorno(c):
+    """Número real de pixels brancos dentro do contorno (inclui os pixels da borda)."""
+    x, y, w, h = cv2.boundingRect(c)
+    m = np.zeros((h, w), np.uint8)
+    cv2.drawContours(m, [c], -1, 255, thickness=-1, offset=(-x, -y))
+    return int(cv2.countNonZero(m))
+
+
+def renderizar_zoom(img_bgr, cx, cy, janela, f_vis, limiar, binarizada, contornos_vis,
+                    mostrar_contornos=True, mostrar_grade=True, largura_saida=900):
+    """Recorta uma janela da imagem e a amplia SEM suavizar (cada pixel vira um quadrado),
+    desenhando os contornos exatamente sobre os pixels.
+    cx, cy: centro em coordenadas da imagem PROCESSADA; f_vis: razão processada/visualizada
+    (= fator de interpolação por eixo quando se mostra a foto sem interpolação, senão 1)."""
+    H, W = img_bgr.shape[:2]
+    cx, cy = cx / f_vis, cy / f_vis
+    jw, jh = int(min(janela, W)), int(min(janela, H))
+    x0 = int(np.clip(round(cx - jw / 2), 0, W - jw))
+    y0 = int(np.clip(round(cy - jh / 2), 0, H - jh))
+    recorte = img_bgr[y0:y0 + jh, x0:x0 + jw]
+    if binarizada:
+        g = recorte[:, :, 1]
+        recorte = cv2.cvtColor(np.where(g <= limiar, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+    escala = max(1, largura_saida // max(jw, jh))
+    ampl = cv2.resize(recorte, None, fx=escala, fy=escala, interpolation=cv2.INTER_NEAREST)
+    if mostrar_grade and escala >= 8:
+        ampl[::escala, :, :] = (170, 170, 170)
+        ampl[:, ::escala, :] = (170, 170, 170)
+    if mostrar_contornos and contornos_vis:
+        for c, id_c, status, (bx, by, bw, bh) in contornos_vis:
+            # caixa do contorno em coordenadas da imagem visualizada
+            if (bx + bw) / f_vis < x0 or bx / f_vis > x0 + jw or (by + bh) / f_vis < y0 or by / f_vis > y0 + jh:
+                continue
+            pts = ((c.reshape(-1, 2).astype(np.float64) + 0.5) / f_vis - (x0, y0)) * escala
+            cor = (0, 200, 0) if status == "contada" else (0, 0, 255)
+            cv2.polylines(ampl, [pts.astype(np.int32).reshape(-1, 1, 2)], True, cor, 2 if escala >= 4 else 1)
+            if escala >= 6:
+                cv2.putText(ampl, str(id_c), (int(pts[:, 0].min()), max(12, int(pts[:, 1].min()) - 4)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, cor, 1, cv2.LINE_AA)
+    return ampl, (x0, y0, jw, jh, escala)
+
+
 # --- FUNÇÃO AUXILIAR DE INTERPOLAÇÃO ---
 def aplicar_interpolacao_bgr(img_bgr, fator_eixo=4):
     """Multiplica cada eixo por fator_eixo (fator_eixo=4 => 16x mais pixels no total)."""
@@ -129,7 +172,7 @@ def calcular_menor_diametro_pixel_um(area_fisica_cm2, total_pixels_img):
 
 
 # --- FUNÇÃO AUXILIAR DE PROCESSAMENTO ---
-def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo, diametro_crivo_min, usar_teto, diametro_teto_max, limite_pequena, limite_grande, desenhar_contornos=False, fator_espalhamento=1.0):
+def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo, diametro_crivo_min, usar_teto, diametro_teto_max, limite_pequena, limite_grande, desenhar_contornos=False, fator_espalhamento=1.0, coletar_detalhes=False, fator_eixo=1):
     altura_px, largura_px, _ = img_bgr.shape
     total_pixels_img = largura_px * altura_px
 
@@ -153,18 +196,27 @@ def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo
     volumes_lista = []
     img_contornos = img_bgr.copy() if desenhar_contornos else None
 
+    detalhes = []        # tabela gota a gota (só se coletar_detalhes)
+    contornos_vis = []   # (contorno, nº, situação, caixa) para o zoom
+    guardar = coletar_detalhes or desenhar_contornos
+
     for c in contornos:
         area_px = cv2.contourArea(c)
+        situacao = "contada"
+        diametro_mancha_um = 0.0
+        area_um2 = 0.0
         if area_px > 0:
             area_um2 = area_px * area_por_pixel_um2
             # Diâmetro equivalente da MANCHA no papel (base dos filtros de ruído)
             diametro_mancha_um = 2 * math.sqrt(area_um2 / math.pi)
-
             if usar_crivo and diametro_mancha_um < diametro_crivo_min:
-                continue
-            if usar_teto and diametro_mancha_um > diametro_teto_max:
-                continue
+                situacao = "descartada: crivo mínimo"
+            elif usar_teto and diametro_mancha_um > diametro_teto_max:
+                situacao = "descartada: teto máximo"
+        else:
+            situacao = "ignorada: contorno sem área (1-2 px)"
 
+        if situacao == "contada":
             # Diâmetro estimado da GOTA = mancha / fator de espalhamento (FE=1: sem correção)
             diametro_um = diametro_mancha_um / fator_espalhamento
 
@@ -184,6 +236,34 @@ def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo
 
             if desenhar_contornos:
                 cv2.drawContours(img_contornos, [c], -1, (0, 255, 0), 2)
+
+        if guardar:
+            id_c = len(contornos_vis) + 1
+            contornos_vis.append((c, id_c, situacao, cv2.boundingRect(c)))
+            if coletar_detalhes:
+                mom = cv2.moments(c)
+                if mom["m00"] > 0:
+                    cx, cy = mom["m10"] / mom["m00"], mom["m01"] / mom["m00"]
+                else:
+                    bx, by, bw, bh = cv2.boundingRect(c)
+                    cx, cy = bx + bw / 2.0, by + bh / 2.0
+                npx = contar_pixels_contorno(c)
+                d_pix_um = 2 * math.sqrt(npx * area_por_pixel_um2 / math.pi)
+                d_gota = diametro_mancha_um / fator_espalhamento
+                detalhes.append({
+                    "Gota nº": id_c,
+                    "Situação": situacao,
+                    "Centro X (px)": round(cx, 1),
+                    "Centro Y (px)": round(cy, 1),
+                    "Pixels (contagem real)": npx,
+                    "Pixels na foto original": round(npx / (fator_eixo ** 2), 2),
+                    "Área do contorno (px)": round(area_px, 1),
+                    "Área do contorno (µm²)": round(area_um2, 1),
+                    "Diâmetro da mancha - área do contorno (µm)": round(diametro_mancha_um, 1),
+                    "Diâmetro da mancha - contagem de pixels (µm)": round(d_pix_um, 1),
+                    "Diâmetro da gota usado (µm)": round(d_gota, 1),
+                    "Volume (µm³)": round((math.pi / 6.0) * d_gota ** 3, 0),
+                })
 
     porcentagem_cobertura = (soma_area_gotas_px / total_pixels_img * 100.0) if total_pixels_img > 0 else 0.0
 
@@ -235,10 +315,58 @@ def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo
         "img_contornos": img_contornos,
         "menor_diametro_1px_um": menor_diametro_1px_um,
         "fator_espalhamento": fator_espalhamento,
+        "detalhes": detalhes,
+        "contornos_vis": contornos_vis,
         "largura_px": largura_px,
         "altura_px": altura_px,
         "total_pixels_img": total_pixels_img
     }
+
+
+# --- SEÇÃO DE ZOOM (fragmento: mexer nos controles não reprocessa a imagem inteira) ---
+_fragment = st.fragment if hasattr(st, "fragment") else (lambda f: f)
+
+@_fragment
+def secao_zoom(img_proc, img_original, res, fator_eixo, limiar_final, tem_detalhes):
+    H, W = img_proc.shape[:2]
+    c1, c2, c3 = st.columns(3)
+    if fator_eixo > 1:
+        base = c1.radio("Imagem", ["Processada (interpolada)", "Foto sem interpolação"], key="zoom_base")
+    else:
+        base = "Processada (interpolada)"
+        c1.caption("Interpolação desligada: a imagem processada é a foto original.")
+    janela = c2.select_slider("Janela (pixels visíveis por lado)", options=[20, 40, 80, 160, 320, 640], value=80, key="zoom_janela")
+    modo = c3.radio("Visualização", ["Colorida", "Binarizada (limiar aplicado)"], key="zoom_modo")
+    k1, k2 = st.columns(2)
+    mostrar_contornos = k1.checkbox("Mostrar contornos (verde = contada, vermelho = descartada)", value=True, key="zoom_cont")
+    mostrar_grade = k2.checkbox("Mostrar grade de pixels", value=True, key="zoom_grade")
+
+    opcoes_alvo = ["Coordenadas"] + (["Gota nº"] if tem_detalhes and res["contornos_vis"] else [])
+    alvo = st.radio("Centralizar em", opcoes_alvo, horizontal=True, key="zoom_alvo")
+    if alvo == "Gota nº":
+        n_max = len(res["contornos_vis"])
+        id_sel = st.number_input("Gota nº (veja a tabela acima)", min_value=1, max_value=n_max, value=1, step=1, key="zoom_id")
+        det = res["detalhes"][int(id_sel) - 1]
+        cx, cy = det["Centro X (px)"], det["Centro Y (px)"]
+        st.caption(f"Gota {int(id_sel)}: {det['Pixels (contagem real)']} px | área do contorno {det['Área do contorno (px)']} px | "
+                   f"diâmetro da mancha {det['Diâmetro da mancha - área do contorno (µm)']} µm (contorno) / "
+                   f"{det['Diâmetro da mancha - contagem de pixels (µm)']} µm (contagem de pixels) | {det['Situação']}")
+    else:
+        cx = st.slider("Posição X (px)", 0, W - 1, W // 2, key="zoom_x")
+        cy = st.slider("Posição Y (px)", 0, H - 1, H // 2, key="zoom_y")
+
+    binarizada = modo.startswith("Binarizada")
+    if binarizada and base.startswith("Foto") and fator_eixo > 1:
+        st.info("A binarização do app é feita sobre a imagem interpolada; por isso a visualização binarizada usa a imagem processada.")
+    if base.startswith("Foto") and fator_eixo > 1 and not binarizada:
+        img_vis, f_vis = img_original, float(fator_eixo)
+    else:
+        img_vis, f_vis = img_proc, 1.0
+    ampl, (x0, y0, jw, jh, esc) = renderizar_zoom(
+        img_vis, cx, cy, janela, f_vis, limiar_final, binarizada,
+        res["contornos_vis"], mostrar_contornos, mostrar_grade)
+    st.image(cv2.cvtColor(ampl, cv2.COLOR_BGR2RGB), output_format="PNG")
+    st.caption(f"Janela {jw}×{jh} px (x {x0}–{x0 + jw}, y {y0}–{y0 + jh}), ampliada {esc}× sem suavização: cada quadrado é 1 pixel.")
 
 
 # --- TÍTULO E BARRA LATERAL DO APLICATIVO ---
@@ -313,6 +441,14 @@ if fator_espalhamento == 1.0:
 else:
     st.sidebar.caption(f"FE = {fator_espalhamento:g}: diâmetros estimados da **gota** (mancha ÷ FE).")
 
+detalhar_gotas = False
+if modo_app == "📊 Análise Individual":
+    detalhar_gotas = st.sidebar.checkbox(
+        "Detalhar gota a gota (pixels e diâmetro)",
+        value=False,
+        help="Gera uma tabela com o número de pixels, a área e o diâmetro equivalente de cada gota (e das descartadas). Pode ser lento em imagens com muitas gotas. Disponível só na análise individual."
+    )
+
 st.sidebar.subheader("📏 Limites de Classificação (µm)")
 limite_pequena = st.sidebar.number_input("Limite Máx. p/ Gotas Finas", min_value=50, max_value=300, value=150, step=10)
 limite_grande = st.sidebar.number_input("Limite Mín. p/ Gotas Médias/Grossas", min_value=200, max_value=600, value=300, step=10)
@@ -366,7 +502,8 @@ if modo_app == "📊 Análise Individual":
             img_proc, limiar_final, area_calc,
             usar_crivo, diametro_crivo_min, usar_teto, diametro_teto_max,
             limite_pequena, limite_grande, desenhar_contornos=True,
-            fator_espalhamento=fator_espalhamento
+            fator_espalhamento=fator_espalhamento,
+            coletar_detalhes=detalhar_gotas, fator_eixo=fator_eixo
         )
 
         menor_d_um = res["menor_diametro_1px_um"]
@@ -444,6 +581,31 @@ if modo_app == "📊 Análise Individual":
                     st.caption("🔴 Atenção: Alto percentual de volume sujeito a escorrimento (> 15%).")
                 else:
                     st.caption("🟢 Risco de escorrimento controlado.")
+
+
+        # --- DETALHE GOTA A GOTA ---
+        if detalhar_gotas:
+            st.markdown("---")
+            st.subheader("🔬 Detalhe gota a gota")
+            df_det = pd.DataFrame(res["detalhes"])
+            st.caption(
+                f"Pixels contados na imagem processada ({'interpolada 16x' if usar_interp_16x else 'resolução original'}); "
+                "a coluna 'Pixels na foto original' converte para a foto sem interpolação. "
+                "O cálculo do app usa a **área do contorno**, que fica um pouco abaixo da contagem real de pixels (o contorno passa pelo centro dos pixels da borda); "
+                "a área verdadeira costuma ficar entre as duas. A coluna de diâmetro por contagem de pixels serve para comparar."
+            )
+            st.dataframe(df_det, use_container_width=True, height=350)
+            buf_det = io.BytesIO()
+            with pd.ExcelWriter(buf_det, engine="openpyxl") as writer:
+                df_det.to_excel(writer, index=False, sheet_name="Gotas")
+            st.download_button("📥 Baixar tabela gota a gota (.xlsx)", data=buf_det.getvalue(),
+                               file_name="detalhe_gotas.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+        # --- ZOOM EM PIXELS ---
+        st.markdown("---")
+        with st.expander("🔍 Inspeção em zoom (ver os pixels e os contornos)", expanded=False):
+            secao_zoom(img_proc, img_original, res, fator_eixo, limiar_final, detalhar_gotas)
 
 
 # ==========================================
