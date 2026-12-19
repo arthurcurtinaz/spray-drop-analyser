@@ -47,37 +47,81 @@ def _ordenar_cantos(pts):
     return np.array([pts[np.argmin(s)], pts[np.argmin(d)],
                      pts[np.argmax(s)], pts[np.argmax(d)]], dtype="float32")  # TL, TR, BR, BL
 
+# Faixas de cor testadas (HSV do OpenCV: H 0-179). Da mais restrita à mais frouxa:
+# a mais restrita separa o cartão de gramado/folhas amareladas; as frouxas ajudam em sombra/nublado.
+_FAIXAS_AMARELO = [
+    ((21, 120, 150), (29, 255, 255)),
+    ((22, 110, 100), (32, 255, 255)),
+    ((19, 100, 100), (30, 255, 255)),
+    ((20,  90,  70), (34, 255, 255)),
+    ((18, 110, 110), (40, 255, 255)),
+]
+
+def _quatro_cantos(hull):
+    per = cv2.arcLength(hull, True)
+    for eps in (0.01, 0.015, 0.02, 0.03, 0.04, 0.05):
+        q = cv2.approxPolyDP(hull, eps * per, True)
+        if len(q) == 4:
+            return q.reshape(4, 2).astype("float32")
+    return cv2.boxPoints(cv2.minAreaRect(hull)).astype("float32")
+
+def _melhor_candidato(peq, proporcao_esperada):
+    """Procura, em várias faixas de amarelo, o objeto que mais parece um retângulo (visto em
+    perspectiva) com a proporção do cartão. Retorna (pontuacao, cantos) ou (0, None)."""
+    hsv = cv2.cvtColor(cv2.GaussianBlur(peq, (7, 7), 0), cv2.COLOR_BGR2HSV)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
+    area_img = peq.shape[0] * peq.shape[1]
+    melhor = (0.0, None)
+    for lo, hi in _FAIXAS_AMARELO:
+        mask = cv2.inRange(hsv, lo, hi)
+        # fecha os "buracos" das gotas azuis e remove ligações finas com folhas/grama
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
+        cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for c in cnts:
+            a = cv2.contourArea(c)
+            if a < 0.03 * area_img:
+                continue
+            hull = cv2.convexHull(c)
+            quad = _quatro_cantos(hull)
+            area_hull = cv2.contourArea(hull)
+            area_quad = cv2.contourArea(quad.reshape(-1, 1, 2))
+            if area_hull < 1 or area_quad < 1:
+                continue
+            ajuste = min(area_quad, area_hull) / max(area_quad, area_hull)   # 1,0 = o contorno É um quadrilátero
+            tl, tr, br, bl = _ordenar_cantos(quad)
+            larg = (np.linalg.norm(tr - tl) + np.linalg.norm(br - bl)) / 2.0
+            alt = (np.linalg.norm(bl - tl) + np.linalg.norm(br - tr)) / 2.0
+            if min(larg, alt) < 1:
+                continue
+            prop = max(larg, alt) / min(larg, alt)
+            desvio = abs(prop / proporcao_esperada - 1.0)
+            # os 4 ângulos devem ficar perto de 90° (a perspectiva distorce, mas não tanto)
+            ok_ang = True
+            for p0, p1, p2 in ((bl, tl, tr), (tl, tr, br), (tr, br, bl), (br, bl, tl)):
+                v1, v2 = p0 - p1, p2 - p1
+                ang = math.degrees(math.acos(np.clip(np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2) + 1e-9), -1, 1)))
+                if not 55 <= ang <= 125:
+                    ok_ang = False
+            if ajuste < 0.90 or desvio > 0.25 or not ok_ang:
+                continue
+            pont = ajuste * (1.0 - desvio) * (0.5 + 0.5 * min(1.0, a / (0.15 * area_img)))
+            if pont > melhor[0]:
+                melhor = (pont, quad)
+    return melhor
+
 def detectar_e_retificar(img_bgr, largura_mm=76.0, altura_mm=26.0, margem_mm=0.3):
     """Retorna (imagem_retificada, area_cm2_efetiva) ou (None, None) se não achar o cartão.
     Descarta `margem_mm` em cada borda (evita pixels do fundo); a área efetiva já desconta isso."""
     h, w = img_bgr.shape[:2]
     escala = 1000 / max(h, w)
     peq = cv2.resize(img_bgr, None, fx=escala, fy=escala, interpolation=cv2.INTER_AREA)
-    hsv = cv2.cvtColor(cv2.GaussianBlur(peq, (7, 7), 0), cv2.COLOR_BGR2HSV)
-    # amarelo (OpenCV: H 0-179). Ajuste se o seu fundo for diferente.
-    mask = cv2.inRange(hsv, (18, 110, 110), (40, 255, 255))   # amarelo saturado (fundos marrons/solo ficam de fora)
-    # as gotas azuis abrem "buracos" no amarelo: fechar para o cartão virar um bloco único
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
-    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not cnts:
+    pont, quad = _melhor_candidato(peq, max(largura_mm, altura_mm) / min(largura_mm, altura_mm))
+    if quad is None:
         return None, None
-    c = max(cnts, key=cv2.contourArea)
-    if cv2.contourArea(c) < 0.05 * peq.shape[0] * peq.shape[1]:
-        return None, None
-    hull = cv2.convexHull(c)
-    ret = cv2.minAreaRect(hull)
-    if cv2.contourArea(hull) < 0.85 * ret[1][0] * ret[1][1]:      # não é um retângulo
-        return None, None
-    quad = cv2.approxPolyDP(hull, 0.02 * cv2.arcLength(hull, True), True)
-    if len(quad) != 4:
-        quad = cv2.boxPoints(cv2.minAreaRect(hull))
-    cantos = _ordenar_cantos(np.asarray(quad)) / escala   # volta à resolução original
-
-    # lado maior/menor do cartão medidos na foto -> define a resolução de saída
+    cantos = _ordenar_cantos(quad) / escala                 # volta à resolução original
     lado_a = np.linalg.norm(cantos[1] - cantos[0]); lado_b = np.linalg.norm(cantos[3] - cantos[0])
-    if lado_a < lado_b:                       # cartão fotografado na vertical: reordena
+    if lado_a < lado_b:                                     # cartão fotografado na vertical
         cantos = np.roll(cantos, -1, axis=0)
         lado_a, lado_b = lado_b, lado_a
     px_por_mm = lado_a / largura_mm
