@@ -67,50 +67,102 @@ def _quatro_cantos(hull):
             return q.reshape(4, 2).astype("float32")
     return cv2.boxPoints(cv2.minAreaRect(hull)).astype("float32")
 
+def _candidatos_da_faixa(mask, area_img, proporcao_esperada):
+    """Objetos da máscara que parecem um cartão. Retorna lista de (ajuste, area, quad, contorno)."""
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    saida = []
+    for c in cnts:
+        a = cv2.contourArea(c)
+        if a < 0.03 * area_img:
+            continue
+        hull = cv2.convexHull(c)
+        quad = _quatro_cantos(hull)
+        area_hull = cv2.contourArea(hull)
+        area_quad = cv2.contourArea(quad.reshape(-1, 1, 2))
+        if area_hull < 1 or area_quad < 1:
+            continue
+        ajuste = min(area_quad, area_hull) / max(area_quad, area_hull)   # 1,0 = o contorno É um quadrilátero
+        tl, tr, br, bl = _ordenar_cantos(quad)
+        larg = (np.linalg.norm(tr - tl) + np.linalg.norm(br - bl)) / 2.0
+        alt = (np.linalg.norm(bl - tl) + np.linalg.norm(br - tr)) / 2.0
+        if min(larg, alt) < 1:
+            continue
+        desvio = abs(max(larg, alt) / min(larg, alt) / proporcao_esperada - 1.0)
+        ok_ang = True                       # os 4 ângulos devem ficar perto de 90° (perspectiva distorce pouco)
+        for p0, p1, p2 in ((bl, tl, tr), (tl, tr, br), (tr, br, bl), (br, bl, tl)):
+            v1, v2 = p0 - p1, p2 - p1
+            ang = math.degrees(math.acos(np.clip(np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2) + 1e-9), -1, 1)))
+            if not 55 <= ang <= 125:
+                ok_ang = False
+        if ajuste < 0.90 or desvio > 0.25 or not ok_ang:
+            continue
+        saida.append((ajuste, a, quad, c))
+    return saida
+
+def _dentro(quad_interno, quad_externo):
+    """True se o centro do quadrilátero interno está dentro do externo."""
+    centro = tuple(float(v) for v in quad_interno.mean(axis=0))
+    return cv2.pointPolygonTest(quad_externo.reshape(-1, 1, 2).astype(np.float32), centro, False) >= 0
+
 def _melhor_candidato(peq, proporcao_esperada):
-    """Procura, em várias faixas de amarelo, o objeto que mais parece um retângulo (visto em
-    perspectiva) com a proporção do cartão. Retorna (pontuacao, cantos) ou (0, None)."""
+    """Começa pela faixa de amarelo mais restrita (a que melhor separa o cartão de grama e folhas
+    amareladas) e só passa para faixas mais frouxas se ela não achar um cartão, ou se uma faixa
+    frouxa achar um quadrilátero que contém o anterior E se ajusta MELHOR a um retângulo.
+    Retorna (quad, contorno) em coordenadas da imagem reduzida, ou (None, None)."""
     hsv = cv2.cvtColor(cv2.GaussianBlur(peq, (7, 7), 0), cv2.COLOR_BGR2HSV)
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
     area_img = peq.shape[0] * peq.shape[1]
-    melhor = (0.0, None)
+    melhor = None                                   # (ajuste, area, quad, contorno)
     for lo, hi in _FAIXAS_AMARELO:
         mask = cv2.inRange(hsv, lo, hi)
         # fecha os "buracos" das gotas azuis e remove ligações finas com folhas/grama
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
-        cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        for c in cnts:
-            a = cv2.contourArea(c)
-            if a < 0.03 * area_img:
-                continue
-            hull = cv2.convexHull(c)
-            quad = _quatro_cantos(hull)
-            area_hull = cv2.contourArea(hull)
-            area_quad = cv2.contourArea(quad.reshape(-1, 1, 2))
-            if area_hull < 1 or area_quad < 1:
-                continue
-            ajuste = min(area_quad, area_hull) / max(area_quad, area_hull)   # 1,0 = o contorno É um quadrilátero
-            tl, tr, br, bl = _ordenar_cantos(quad)
-            larg = (np.linalg.norm(tr - tl) + np.linalg.norm(br - bl)) / 2.0
-            alt = (np.linalg.norm(bl - tl) + np.linalg.norm(br - tr)) / 2.0
-            if min(larg, alt) < 1:
-                continue
-            prop = max(larg, alt) / min(larg, alt)
-            desvio = abs(prop / proporcao_esperada - 1.0)
-            # os 4 ângulos devem ficar perto de 90° (a perspectiva distorce, mas não tanto)
-            ok_ang = True
-            for p0, p1, p2 in ((bl, tl, tr), (tl, tr, br), (tr, br, bl), (br, bl, tl)):
-                v1, v2 = p0 - p1, p2 - p1
-                ang = math.degrees(math.acos(np.clip(np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2) + 1e-9), -1, 1)))
-                if not 55 <= ang <= 125:
-                    ok_ang = False
-            if ajuste < 0.90 or desvio > 0.25 or not ok_ang:
-                continue
-            pont = ajuste * (1.0 - desvio) * (0.5 + 0.5 * min(1.0, a / (0.15 * area_img)))
-            if pont > melhor[0]:
-                melhor = (pont, quad)
-    return melhor
+        cands = _candidatos_da_faixa(mask, area_img, proporcao_esperada)
+        if not cands:
+            continue
+        cand = max(cands, key=lambda t: t[0] * min(1.0, t[1] / (0.15 * area_img)))
+        if melhor is None:
+            melhor = cand
+        elif cand[1] > melhor[1] and _dentro(melhor[2], cand[2]) and cand[0] > melhor[0] + 0.01:
+            melhor = cand
+    if melhor is None:
+        return None, None
+    return melhor[2], melhor[3]
+
+def _refinar_cantos(pts_contorno, quad):
+    """Ajusta uma reta robusta a cada lado do cartão (ignora pequenos cortes por reflexo/sombra)
+    e recalcula os cantos pela interseção das retas. Se algo parecer estranho, mantém os cantos."""
+    q = _ordenar_cantos(quad)
+    diag = float(np.linalg.norm(q[2] - q[0]))
+    tol = 0.012 * diag
+    pts = pts_contorno.reshape(-1, 2).astype(np.float64)
+    retas = []
+    for i in range(4):
+        p0, p1 = q[i].astype(np.float64), q[(i + 1) % 4].astype(np.float64)
+        d = p1 - p0; L = np.linalg.norm(d)
+        if L < 1:
+            return q
+        u = d / L; n = np.array([-u[1], u[0]])
+        rel = pts - p0
+        t = rel @ u / L; dist = np.abs(rel @ n)
+        sel = (t > 0.08) & (t < 0.92) & (dist < tol)
+        if sel.sum() < 15:
+            return q
+        vx, vy, x0, y0 = cv2.fitLine(pts[sel].astype(np.float32), cv2.DIST_HUBER, 0, 0.01, 0.01).ravel()
+        retas.append((np.array([x0, y0], np.float64), np.array([vx, vy], np.float64)))
+    novos = []
+    for i in range(4):
+        (a, u1), (b, u2) = retas[i - 1], retas[i]          # lados que se encontram no canto i
+        A = np.array([u1, -u2]).T
+        if abs(np.linalg.det(A)) < 1e-6:
+            return q
+        t = np.linalg.solve(A, b - a)
+        novos.append(a + u1 * t[0])
+    novos = np.array(novos, np.float32)
+    if np.max(np.linalg.norm(novos - q, axis=1)) > 0.05 * diag:
+        return q
+    return novos
 
 def detectar_e_retificar(img_bgr, largura_mm=76.0, altura_mm=26.0, margem_mm=0.3):
     """Retorna (imagem_retificada, area_cm2_efetiva) ou (None, None) se não achar o cartão.
@@ -118,10 +170,10 @@ def detectar_e_retificar(img_bgr, largura_mm=76.0, altura_mm=26.0, margem_mm=0.3
     h, w = img_bgr.shape[:2]
     escala = 1000 / max(h, w)
     peq = cv2.resize(img_bgr, None, fx=escala, fy=escala, interpolation=cv2.INTER_AREA)
-    pont, quad = _melhor_candidato(peq, max(largura_mm, altura_mm) / min(largura_mm, altura_mm))
+    quad, contorno = _melhor_candidato(peq, max(largura_mm, altura_mm) / min(largura_mm, altura_mm))
     if quad is None:
         return None, None
-    cantos = _ordenar_cantos(quad) / escala                 # volta à resolução original
+    cantos = _refinar_cantos(contorno, quad) / escala        # volta à resolução original
     lado_a = np.linalg.norm(cantos[1] - cantos[0]); lado_b = np.linalg.norm(cantos[3] - cantos[0])
     if lado_a < lado_b:                                     # cartão fotografado na vertical
         cantos = np.roll(cantos, -1, axis=0)
@@ -353,6 +405,7 @@ def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo
     return {
         "total_gotas": total_gotas,
         "geometrias_invalidas_excluidas": geometrias_invalidas_excluidas,
+        "densidade": (total_gotas / area_fisica_cm2) if area_fisica_cm2 > 0 else 0.0,   # gotas/cm²
         "cobertura": porcentagem_cobertura,
         "finas": gotas_finas,
         "medias": gotas_medias,
@@ -582,8 +635,10 @@ if modo_app == "📊 Análise Individual":
         st.subheader("📈 Relatório de Resultados")
         st.caption("Diâmetros: " + ("equivalentes da **mancha** no papel (FE = 1,0)." if fator_espalhamento == 1.0 else f"estimados da **gota** (mancha ÷ FE, FE = {fator_espalhamento:g})."))
 
-        m1, m2, m3, m4 = st.columns(4)
+        m1, m1b, m2, m3, m4 = st.columns(5)
         m1.metric("Total de Gotas", res["total_gotas"])
+        m1b.metric("Densidade", f"{res['densidade']:.1f} gotas/cm²",
+                   help=f"Total de gotas ÷ área analisada ({area_calc:.2f} cm²).")
         m2.metric("Cobertura", f"{res['cobertura']:.2f}%")
         m3.metric("DMV (D0.5)", f"{res['dmv']:.1f} µm")
         m4.metric("Span", f"{res['span']:.2f}")
@@ -747,6 +802,7 @@ else:
                     "Limiar Usado": limiar_final,
                     "Total Gotas": res["total_gotas"],
                     "Geometrias > 4000µm Excluídas": res["geometrias_invalidas_excluidas"],
+                    "Gotas/cm²": round(res["densidade"], 1),
                     "Cobertura (%)": round(res["cobertura"], 2),
                     f"Gotas Finas (<{limite_pequena}µm)": res["finas"],
                     "Gotas Médias": res["medias"],
