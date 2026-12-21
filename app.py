@@ -563,10 +563,15 @@ diametro_crivo_min = 20.0
 if usar_crivo:
     diametro_crivo_min = st.sidebar.number_input("Descartar abaixo de (µm):", min_value=1.0, max_value=100.0, value=20.0, step=5.0)
 
-usar_teto = st.sidebar.checkbox("Ativar Teto Máximo (Borrões)", value=True)
-diametro_teto_max = 800.0
-if usar_teto:
-    diametro_teto_max = st.sidebar.number_input("Descartar acima de (µm):", min_value=300.0, max_value=2000.0, value=800.0, step=50.0)
+usar_teto = True
+diametro_teto_max = st.sidebar.number_input(
+    "Teto Máximo — Borrões (µm):",
+    min_value=300.0,
+    max_value=4000.0,
+    value=2000.0,
+    step=50.0,
+    help="Filtro sempre ativo: descarta manchas com diâmetro equivalente acima do valor informado (entre 300 e 4000 µm)."
+)
 
 # Exibe o limite discreto logo abaixo do título
 limite_pixel_placeholder.caption(
@@ -637,7 +642,7 @@ if modo_app == "📊 Análise Individual":
 
         m1, m1b, m2, m3, m4 = st.columns(5)
         m1.metric("Total de Gotas", res["total_gotas"])
-        m1b.metric("Densidade", f"{res['densidade']:.1f} gotas/cm²",
+        m1b.metric("Densidade (gotas/cm²)", f"{res['densidade']:.1f}",
                    help=f"Total de gotas ÷ área analisada ({area_calc:.2f} cm²).")
         m2.metric("Cobertura", f"{res['cobertura']:.2f}%")
         m3.metric("DMV (D0.5)", f"{res['dmv']:.1f} µm")
@@ -802,7 +807,7 @@ else:
                     "Limiar Usado": limiar_final,
                     "Total Gotas": res["total_gotas"],
                     "Geometrias > 4000µm Excluídas": res["geometrias_invalidas_excluidas"],
-                    "Gotas/cm²": round(res["densidade"], 1),
+                    "Densidade (gotas/cm²)": round(res["densidade"], 1),
                     "Cobertura (%)": round(res["cobertura"], 2),
                     f"Gotas Finas (<{limite_pequena}µm)": res["finas"],
                     "Gotas Médias": res["medias"],
