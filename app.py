@@ -8,10 +8,12 @@ import io
 
 # --- CONFIGURAÇÃO DA PÁGINA ---
 st.set_page_config(
-    page_title="GotasLab", 
-    page_icon="💧", 
+    page_title="GotasLab",
+    page_icon="💧",
     layout="wide"
 )
+
+LIMITE_GEOMETRIA_INVALIDA_UM = 4000.0
 
 # --- CONFIGURAÇÃO DE PWA PARA INSTALAÇÃO DIRETA ---
 pwa_code = """
@@ -234,8 +236,9 @@ def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo
     gotas_finas = 0
     gotas_medias = 0
     gotas_grossas = 0
+    geometrias_invalidas_excluidas = 0
     soma_area_gotas_px = 0
-    
+
     diametros_lista = []
     volumes_lista = []
     img_contornos = img_bgr.copy() if desenhar_contornos else None
@@ -253,7 +256,10 @@ def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo
             area_um2 = area_px * area_por_pixel_um2
             # Diâmetro equivalente da MANCHA no papel (base dos filtros de ruído)
             diametro_mancha_um = 2 * math.sqrt(area_um2 / math.pi)
-            if usar_crivo and diametro_mancha_um < diametro_crivo_min:
+            if diametro_mancha_um > LIMITE_GEOMETRIA_INVALIDA_UM:
+                situacao = f"descartada: geometria inválida (> {LIMITE_GEOMETRIA_INVALIDA_UM:g} µm)"
+                geometrias_invalidas_excluidas += 1
+            elif usar_crivo and diametro_mancha_um < diametro_crivo_min:
                 situacao = "descartada: crivo mínimo"
             elif usar_teto and diametro_mancha_um > diametro_teto_max:
                 situacao = "descartada: teto máximo"
@@ -319,20 +325,20 @@ def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo
         dados_ordenados = sorted(zip(diametros_lista, volumes_lista), key=lambda x: x[0])
         d_arr = np.array([x[0] for x in dados_ordenados])
         v_arr = np.array([x[1] for x in dados_ordenados])
-        
+
         vol_acumulado = np.cumsum(v_arr)
         vol_total = vol_acumulado[-1]
-        
+
         if vol_total > 0:
             vol_relativo = vol_acumulado / vol_total
             idx_10 = np.searchsorted(vol_relativo, 0.10)
             idx_50 = np.searchsorted(vol_relativo, 0.50)
             idx_90 = np.searchsorted(vol_relativo, 0.90)
-            
-            d01 = d_arr[min(idx_10, len(d_arr)-1)]
-            dmv = d_arr[min(idx_50, len(d_arr)-1)]
-            d09 = d_arr[min(idx_90, len(d_arr)-1)]
-            
+
+            d01 = d_arr[min(idx_10, len(d_arr) - 1)]
+            dmv = d_arr[min(idx_50, len(d_arr) - 1)]
+            d09 = d_arr[min(idx_90, len(d_arr) - 1)]
+
             if dmv > 0:
                 span = (d09 - d01) / dmv
 
@@ -346,6 +352,7 @@ def processar_imagem_unica(img_bgr, limiar_aplicado, area_fisica_cm2, usar_crivo
 
     return {
         "total_gotas": total_gotas,
+        "geometrias_invalidas_excluidas": geometrias_invalidas_excluidas,
         "cobertura": porcentagem_cobertura,
         "finas": gotas_finas,
         "medias": gotas_medias,
@@ -435,7 +442,7 @@ st.sidebar.markdown("---")
 st.sidebar.header("⚙️ Parâmetros de Calibração")
 
 tipo_papel = st.sidebar.selectbox(
-    "Área Física de Referência", 
+    "Área Física de Referência",
     ["Papel Padrão (19.75 cm²)", "Amostra Pequena (1.00 cm²)", "Personalizado (largura × altura)"]
 )
 
@@ -459,10 +466,10 @@ usar_interp_16x = st.sidebar.checkbox(
 fator_eixo = 4 if usar_interp_16x else 1
 
 sensibilidade_extra = st.sidebar.slider(
-    "Ajuste Fino do Limiar (Offset)", 
-    min_value=-50, 
-    max_value=50, 
-    value=0, 
+    "Ajuste Fino do Limiar (Offset)",
+    min_value=-50,
+    max_value=50,
+    value=0,
     step=1
 )
 
@@ -519,9 +526,9 @@ limite_pixel_placeholder.caption(
 # ==========================================
 if modo_app == "📊 Análise Individual":
     st.write("Faça o upload de uma foto individual para visualizar o limiar calculado (Canal Verde), binarização, contornos e o relatório detalhado.")
-    
+
     uploaded_file = st.file_uploader("📂 Escolha a foto do papel hidrossensível", type=["jpg", "jpeg", "png"])
-    
+
     if uploaded_file is not None:
         image_pil = Image.open(uploaded_file).convert('RGB')
         img_original = np.array(image_pil)
@@ -568,13 +575,13 @@ if modo_app == "📊 Análise Individual":
             st.image(img_contornos_rgb, use_container_width=True)
 
         st.markdown("---")
-        
+
         interp_info = "Interpolação 16x ativa (4x por eixo)" if usar_interp_16x else "Resolução original (1x)"
         st.info(f"🔍 **Parâmetros de Binarização (Canal Verde):** Limiar base de Otsu = **{int(limiar_otsu)}** | Limiar Aplicado (com Offset) = **{limiar_final}** | {interp_info}")
 
         st.subheader("📈 Relatório de Resultados")
         st.caption("Diâmetros: " + ("equivalentes da **mancha** no papel (FE = 1,0)." if fator_espalhamento == 1.0 else f"estimados da **gota** (mancha ÷ FE, FE = {fator_espalhamento:g})."))
-        
+
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Total de Gotas", res["total_gotas"])
         m2.metric("Cobertura", f"{res['cobertura']:.2f}%")
@@ -603,7 +610,7 @@ if modo_app == "📊 Análise Individual":
         with st.container(border=True):
             st.subheader("⚠️ Análise Volumétrica de Risco de Perdas")
             p1, p2 = st.columns(2)
-            
+
             with p1:
                 st.metric(
                     label="💨 Volume em Gotas < 150 µm (Potencial de Deriva)",
@@ -614,7 +621,7 @@ if modo_app == "📊 Análise Individual":
                     st.caption("🔴 Atenção: Alto percentual de volume sujeito à deriva (> 15%).")
                 else:
                     st.caption("🟢 Nível de deriva dentro de limites aceitáveis.")
-                    
+
             with p2:
                 st.metric(
                     label="🌊 Volume em Gotas > 600 µm (Potencial de Escorrimento)",
@@ -625,7 +632,6 @@ if modo_app == "📊 Análise Individual":
                     st.caption("🔴 Atenção: Alto percentual de volume sujeito a escorrimento (> 15%).")
                 else:
                     st.caption("🟢 Risco de escorrimento controlado.")
-
 
         # --- DETALHE GOTA A GOTA ---
         if detalhar_gotas:
@@ -651,19 +657,23 @@ if modo_app == "📊 Análise Individual":
         with st.expander("🔍 Inspeção em zoom (ver os pixels e os contornos)", expanded=False):
             secao_zoom(img_proc, img_original, res, fator_eixo, limiar_final, detalhar_gotas)
 
+        st.markdown("---")
+        extra_info = f" ({res['geometrias_invalidas_excluidas']} excluída(s) nesta análise)" if res["geometrias_invalidas_excluidas"] else ""
+        st.caption(f"geometrias maiores que {LIMITE_GEOMETRIA_INVALIDA_UM:g} µm não estão sendo computadas{extra_info}.")
+
 
 # ==========================================
 # MODO 2: ANÁLISE EM LOTE E EXPORTAÇÃO EXCEL
 # ==========================================
 else:
     st.write("📂 Faça o upload de **várias fotos** de uma vez para processar o lote completo e gerar a planilha detalhada em Excel.")
-    
+
     uploaded_files = st.file_uploader(
-        "Selecione as fotos do papel hidrossensível", 
-        type=["jpg", "jpeg", "png"], 
+        "Selecione as fotos do papel hidrossensível",
+        type=["jpg", "jpeg", "png"],
         accept_multiple_files=True
     )
-    
+
     if uploaded_files:
         st.info(f"📁 {len(uploaded_files)} imagem(ns) na fila de processamento.")
 
@@ -678,15 +688,15 @@ else:
             limite_pixel_placeholder.caption(
                 f"📐 Menor gota teórica (1 px na 1ª foto {p_w * fator_eixo}×{p_h * fator_eixo} px, {modo_px}, {area_ref_1a:g} cm²): **~{limite_1a_foto:.1f} µm** (diâmetro equivalente)"
             )
-        
+
         if st.button("🚀 Processar Lote e Gerar Excel"):
             resultados_lote = []
             barra_progresso = st.progress(0)
             total_arquivos = len(uploaded_files)
-            
+
             imagens_carregadas = []
             otsus_individuais = []
-            
+
             for uploaded_file in uploaded_files:
                 image_pil = Image.open(uploaded_file).convert('RGB')
                 img_original = np.array(image_pil)
@@ -696,16 +706,16 @@ else:
 
                 # Aplica interpolação 16x (4x por eixo) antes do Otsu
                 img_proc = aplicar_interpolacao_bgr(img_original, fator_eixo=fator_eixo)
-                
+
                 img_canal = img_proc[:, :, 1]
                 limiar_otsu, _ = cv2.threshold(img_canal, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-                
+
                 imagens_carregadas.append((uploaded_file.name, img_proc, limiar_otsu, cartao_ok, area_calc))
                 otsus_individuais.append(limiar_otsu)
-            
+
             usar_global = "Global" in metodo_otsu_lote
             otsu_global_calculado = int(np.median(otsus_individuais)) if usar_global else None
-            
+
             if usar_global:
                 limiar_global_final = int(max(0, min(255, otsu_global_calculado + sensibilidade_extra)))
                 st.info(f"🌐 **Limiar Global Unificado Calculado:** Otsu Mediano = **{otsu_global_calculado}** | Aplicado a todas (com Offset) = **{limiar_global_final}**")
@@ -736,6 +746,7 @@ else:
                     "Limiar Otsu": otsu_base_exibir,
                     "Limiar Usado": limiar_final,
                     "Total Gotas": res["total_gotas"],
+                    "Geometrias > 4000µm Excluídas": res["geometrias_invalidas_excluidas"],
                     "Cobertura (%)": round(res["cobertura"], 2),
                     f"Gotas Finas (<{limite_pequena}µm)": res["finas"],
                     "Gotas Médias": res["medias"],
@@ -768,3 +779,8 @@ else:
                 file_name="relatorio_lote_gotas_completo.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             )
+
+            total_inv_lote = sum(r["Geometrias > 4000µm Excluídas"] for r in resultados_lote)
+            st.markdown("---")
+            extra_lote = f" ({total_inv_lote} excluída(s) no lote)" if total_inv_lote else ""
+            st.caption(f"geometrias maiores que {LIMITE_GEOMETRIA_INVALIDA_UM:g} µm não estão sendo computadas{extra_lote}.")
